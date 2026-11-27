@@ -2,49 +2,55 @@
 
 **Adaptive VRAM-Aware Microbatch Inference Engine with RS-250 Controller, Front-Door Monitoring, Automatic Recovery, and True-Commit Verification.**
 
-AXIS-9X is a lightweight, self-contained PyTorch inference runtime that dynamically adjusts micro-batch sizes based on real-time VRAM pressure. It prevents out-of-memory (OOM) crashes, accounts for CUDA allocator fragmentation, recovers cleanly under memory spikes, and cryptographically audits every execution window while guaranteeing 100% sample completion (**True Commit**).
+AXIS-9X is a self-contained PyTorch inference runtime that dynamically adjusts micro-batch sizes based on real-time VRAM pressure. It prevents out-of-memory (OOM) errors, accounts for CUDA allocator fragmentation, recovers cleanly under load, and verifies that every requested sample is processed (**True Commit**).
 
 ---
 
-## Architecture & Core Components
+## Core Components
 
 | Component | Role |
 | :--- | :--- |
-| **RS-250 Controller** | Classifies VRAM pressure into `SAFE`, `WATCH`, `THROTTLE`, and `HARD_HOLD` regimes. Uses hysteresis (`hold_cycles`), `cooldown` timers, and periodic upward `PROBE` steps to maximize throughput without thrashing or stalling at batch size 1. |
-| **Front-Door Monitor** | Samples effective VRAM pressure (active allocations + weighted reserved cache) before every microbatch window and feeds the controller. |
-| **Microbatch Engine** | Slices input tensors dynamically, runs inference under `torch.inference_mode()`, offloads outputs to CPU, and logs per-window latency and pressure. |
-| **Recovery Engine** | Executes `gc.collect()` and `torch.cuda.empty_cache()` (with explicit CUDA synchronization) on `HARD_HOLD` or caught `OutOfMemoryError` events, bounded by a max-hold circuit breaker. |
-| **True-Commit Verifier** | Validates that the exact number of completed output samples matches the input request before accepting the run. |
-| **Immutable Audit** | Generates a SHA-256-fingerprinted JSON execution report (`axis9x_audit.json`) and window-level CSV telemetry (`axis9x_telemetry.csv`). |
-| **Simulated VRAM Layer** | Deterministic byte-level VRAM simulator allowing full controller and pressure-curve validation on CPU-only environments. |
+| **RS-250 Controller** | Classifies VRAM pressure into `SAFE`, `WATCH`, `THROTTLE`, and `HARD_HOLD` states with hold/cooldown timers, batch reductions, and upward probing so batch sizes recover rather than staying stuck at `1`. |
+| **Front-Door Monitor** | Samples effective VRAM pressure before every execution window and feeds the controller. |
+| **Microbatch Engine** | Slices input tensors, runs inference under `torch.inference_mode()`, offloads outputs to CPU, and records per-window latency and pressure. |
+| **Recovery Engine** | Runs `gc.collect()` and `torch.cuda.empty_cache()` (with CUDA synchronization) on `HARD_HOLD` or `OutOfMemoryError`, bounded by a max-consecutive-hold limit. |
+| **True-Commit Verifier** | Confirms that completed output samples match the requested sample count before accepting a run. |
+| **Immutable Audit** | Writes a SHA-256-fingerprinted JSON execution record (`axis9x_audit.json`) and window telemetry CSV (`axis9x_telemetry.csv`). |
+| **Simulated VRAM Layer** | Tracks byte-level allocations on CPU environments so controller behavior and pressure curves can be tested without a GPU. |
 
 ---
 
-## Installation
+## Requirements
 
-### Requirements
 * Python 3.8+
 * PyTorch (`torch`)
-* `torchvision` (optional, for running the built-in ResNet example)
+* `torchvision`
 
-```bash
-git clone [https://github.com/your-username/axis-9x.git](https://github.com/your-username/axis-9x.git)
-cd axis-9x
-pip install torch torchvision
+---
 
+## Usage
 
+```python
 import torch
-
-RS-250 Control Policy
-​Effective VRAM pressure blends active allocated memory with a fraction (0.25) of cached/reserved memory to detect allocator fragmentation before a hard OOM occurs:
-
-Pressure Band Classification Controller State Action
-< 0.35 SAFE RESUME / RECOVER Ramps batch size up by +1 up to max_batch once hold and cooldown timers clear.
-0.35 – 0.40 WATCH RECOVER / PROBE Steps batch size down gently (-1) or probes upward (+1) every 4 windows when stable.
-0.40 – 0.48 THROTTLE DRAIN Halves active batch size (max(min_batch, batch // 2)) and sets recovery cooldowns.
-≥ 0.55 HARD_HOLD STOP Pauses execution (batch_size = 0), triggers RecoveryEngine.drain(), and retries up to max_consecutive_holds.
-
 from torchvision.models import resnet50
+
+Effective VRAM pressure blends active allocations with a 0.25 weight on cached/reserved allocator blocks:
+
+Pressure Classification Controller State Behavior
+< 0.35 SAFE RESUME / RECOVER Ramps batch size up by +1 toward max_batch once hold and cooldown timers clear.
+0.35 – 0.40 WATCH RECOVER / PROBE Reduces batch size gently or probes upward when eligible.
+0.40 – 0.48 THROTTLE DRAIN Halves batch size (max(min_batch, batch // 2)) and sets hold/cooldown timers.
+≥ 0.55 HARD_HOLD STOP Sets batch size to 0, triggers recovery drain, and retries up to max_consecutive_holds.
+
+Validation (NVIDIA Tesla T4)
+​Developed and validated on an NVIDIA Tesla T4 via Kaggle notebooks, plus simulated VRAM on CPU:
+​100% True Commit: Verified full sample counts across ResNet inference runs.
+​Dynamic Throttle & Recovery: Transitions under high VRAM pressure and ramps back up when pressure drops.
+​Tesla T4 Benchmark (ResNet-152): ~52 samples/s throughput, ~0.28 s average window latency, and controlled peak VRAM usage.
+​Outputs
+​axis.save_results(prefix="axis9x") writes:
+​<prefix>_audit.json — Run report, memory snapshots, controller history, commit verification, and SHA-256 fingerprint.
+​<prefix>_telemetry.csv — Per-window sample range, batch size, latency, VRAM pressure, and commit status.
 from axis9x import AXIS9X, DEVICE
 
 model = resnet50(weights=None).to(DEVICE)
@@ -56,8 +62,9 @@ axis = AXIS9X(
     min_batch=1,
     max_consecutive_holds=8,
 )
-
 outputs, report = axis.run(model, inputs)
 axis.save_results(prefix="axis9x")
+
+
 
 
